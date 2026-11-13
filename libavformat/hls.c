@@ -1316,6 +1316,10 @@ static int update_init_section(struct playlist *pls, struct segment *seg)
     if (seg->init_section == pls->cur_init_section)
         return 0;
 
+    if (seg->init_section && pls->cur_init_section)
+        if (strcmp(seg->init_section->url, pls->cur_init_section->url) == 0)
+            return 0;
+
     pls->cur_init_section = NULL;
 
     if (!seg->init_section)
@@ -1761,6 +1765,7 @@ static int set_stream_info_from_input_stream(AVStream *st, struct playlist *pls,
     else
         avpriv_set_pts_info(st, ist->pts_wrap_bits, ist->time_base.num, ist->time_base.den);
 
+    av_dict_copy(&st->metadata, ist->metadata, 0);
     st->internal->need_context_update = 1;
 
     return 0;
