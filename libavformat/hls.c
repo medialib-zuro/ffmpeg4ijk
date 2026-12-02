@@ -67,7 +67,6 @@ enum KeyType {
 };
 
 struct segment {
-    int ignored;
     int64_t previous_duration;
     int64_t duration;
     int64_t start_time;
@@ -220,6 +219,7 @@ typedef struct HLSContext {
     AVIOContext *playlist_pb;
     int hls_io_protocol_enable;
     char * hls_io_protocol;
+    int is_packet_discontinuity;
 } HLSContext;
 
 static void free_segment_list(struct playlist *pls)
@@ -1846,6 +1846,7 @@ static int hls_read_header(AVFormatContext *s, AVDictionary **options)
     c->first_packet = 1;
     c->first_timestamp = AV_NOPTS_VALUE;
     c->cur_timestamp = AV_NOPTS_VALUE;
+    c->is_packet_discontinuity = 0;
 
     if (options && *options)
         av_dict_copy(&c->avio_opts, *options, 0);
@@ -2180,27 +2181,33 @@ static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
 
                 }
                 seg = current_segment(pls);
-                if (seg && seg->ignored) {
-                    av_packet_unref(&pls->pkt);
-                    continue;
-                }
 #if 0
                 if (pls->seek_timestamp == AV_NOPTS_VALUE)
                     break;
 #else /* VOD: 跳过异常时间戳 */
                 if (pls->seek_timestamp == AV_NOPTS_VALUE) {
-                    if (!(c->ctx->ctx_flags & AVFMTCTX_UNSEEKABLE) && AV_NOPTS_VALUE != c->cur_timestamp && AV_NOPTS_VALUE != pls->pkt.dts) {
-                       int64_t dts_timestamp = av_rescale_q(pls->pkt.dts, get_timebase(pls), AV_TIME_BASE_Q);
-                        if (abs(c->cur_timestamp - dts_timestamp) > 10 * AV_TIME_BASE) {
-                           if (seg) seg->ignored = 1;
-                           av_log(NULL, AV_LOG_INFO,
-                                  "  skip segment:%ld %d:%p index:%d dts:%ld cur:%ld \n",
-                                  pls->cur_seq_no - pls->start_seq_no, i, pls->ctx,
-                                  pls->pkt.stream_index, dts_timestamp, c->cur_timestamp);
-                           av_packet_unref(&pls->pkt);
-                           continue;
+                    if (!(c->ctx->ctx_flags & AVFMTCTX_UNSEEKABLE)) {
+                        if (AV_NOPTS_VALUE != c->cur_timestamp &&
+                            AV_NOPTS_VALUE != pls->pkt.dts) {
+                            int64_t dts_timestamp = av_rescale_q(pls->pkt.dts, get_timebase(pls), AV_TIME_BASE_Q);
+                            if (abs(c->cur_timestamp - dts_timestamp) > 30 * AV_TIME_BASE) {
+                                c->is_packet_discontinuity = 1;
+                                av_log(NULL, AV_LOG_VERBOSE,
+                                       " stream:%d:%d skip packet dts:%.2f cur:%.2f \n",
+                                       i, pls->pkt.stream_index, dts_timestamp * 1.0 / AV_TIME_BASE, c->cur_timestamp * 1.0 / AV_TIME_BASE);
+                                av_packet_unref(&pls->pkt);
+                                continue;
+                            } else {
+                                c->is_packet_discontinuity = 0;
+                            }
+                        } else if (c->is_packet_discontinuity && AV_NOPTS_VALUE == pls->pkt.dts) {
+                            av_log(NULL, AV_LOG_VERBOSE,
+                                    " stream:%d:%d skip packet dts:null cur:%.2f \n",
+                                    i, pls->pkt.stream_index, c->cur_timestamp * 1.0 / AV_TIME_BASE);
+                            av_packet_unref(&pls->pkt);
+                            continue;
                         }
-                     }
+                    }
                     break;
                 }
 #endif
