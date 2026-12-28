@@ -138,6 +138,11 @@ typedef struct MOVIndexRange {
     int64_t end;
 } MOVIndexRange;
 
+typedef struct MOVPacketNode {
+    AVPacket pkt;
+    struct MOVPacketNode *next;
+} MOVPacketNode;
+
 typedef struct MOVStreamContext {
     AVIOContext *pb;
     int pb_is_copied;
@@ -226,6 +231,9 @@ typedef struct MOVStreamContext {
         int64_t auxiliary_info_index;
         struct AVAESCTR* aes_ctr;
     } cenc;
+
+    MOVPacketNode *reorder_head; ///< per-stream packet queue head (FIFO)
+    MOVPacketNode *reorder_tail; ///< per-stream packet queue tail (FIFO)
 } MOVStreamContext;
 
 typedef struct MOVContext {
@@ -281,6 +289,11 @@ typedef struct MOVContext {
     int32_t movie_display_matrix[3][3]; ///< display matrix from mvhd
     int have_read_mfra_size;
     uint32_t mfra_size;
+    /* Reorder packets by DTS when demuxing fragments in file-offset order */
+    int      reorder_packets;   ///< user option: enable offset-order demux + DTS reordering
+    int      reorder_enabled;   ///< runtime gate for offset-order demux
+    int      reorder_count;     ///< total packets queued across all streams
+    int      reorder_eof;       ///< no more samples to read from the demuxer
 } MOVContext;
 
 int ff_mp4_read_descr_len(AVIOContext *pb);

@@ -74,6 +74,8 @@ typedef struct MOVParseTableEntry {
 
 static int mov_read_default(MOVContext *c, AVIOContext *pb, MOVAtom atom);
 static int mov_read_mfra(MOVContext *c, AVIOContext *f);
+static void mov_reorder_clear(MOVContext *mov);
+static int mov_reorder_is_eligible(MOVContext *mov, AVIOContext *pb);
 static int64_t add_ctts_entry(MOVStts** ctts_data, unsigned int* ctts_count, unsigned int* allocated_size,
                               int count, int duration);
 
@@ -6655,6 +6657,8 @@ static int mov_read_close(AVFormatContext *s)
     av_freep(&mov->aes_decrypt);
     av_freep(&mov->chapter_tracks);
 
+    mov_reorder_clear(mov);
+
     return 0;
 }
 
@@ -6995,6 +6999,7 @@ static int mov_read_header(AVFormatContext *s)
         }
     }
     ff_configure_buffers_for_index(s, AV_TIME_BASE);
+    mov->reorder_enabled = mov_reorder_is_eligible(mov, pb);
 
     for (i = 0; i < mov->frag_index.nb_items; i++)
         if (mov->frag_index.item[i].moof_offset <= mov->fragment.moof_offset)
@@ -7003,8 +7008,90 @@ static int mov_read_header(AVFormatContext *s)
     return 0;
 }
 
+/* Offset-order demux + DTS reordering for fragmented MP4 over HTTP. */
+
+static int mov_reorder_is_eligible(MOVContext *mov, AVIOContext *pb)
+{
+    const char *proto;
+    int i;
+
+    if (!mov->reorder_packets || !mov->trex_count)
+        return 0;
+    if (!mov->fc->url || !(pb->seekable & AVIO_SEEKABLE_NORMAL))
+        return 0;
+    proto = avio_find_protocol_name(mov->fc->url);
+    if (!proto || !strcmp(proto, "file") || !strcmp(proto, "pipe") ||
+        !strcmp(proto, "cache"))
+        return 0;
+    /* External dref tracks have their own PB and cannot be pos-ordered here. */
+    for (i = 0; i < mov->fc->nb_streams; i++) {
+        MOVStreamContext *sc = mov->fc->streams[i]->priv_data;
+        if (sc && sc->pb && sc->pb != pb)
+            return 0;
+    }
+    return 1;
+}
+
+static int64_t mov_reorder_pkt_dts(AVFormatContext *s, const AVPacket *pkt)
+{
+    int64_t dts = pkt->dts != AV_NOPTS_VALUE ? pkt->dts : pkt->pts;
+    if (dts == AV_NOPTS_VALUE)
+        return INT64_MAX;
+    return av_rescale_q(dts, s->streams[pkt->stream_index]->time_base,
+                        AV_TIME_BASE_Q);
+}
+
+static void mov_reorder_clear(MOVContext *mov)
+{
+    int i;
+    for (i = 0; i < mov->fc->nb_streams; i++) {
+        MOVStreamContext *sc = mov->fc->streams[i]->priv_data;
+        if (!sc)
+            continue;
+        while (sc->reorder_head) {
+            MOVPacketNode *node = sc->reorder_head;
+            sc->reorder_head = node->next;
+            av_packet_unref(&node->pkt);
+            av_free(node);
+        }
+        sc->reorder_tail = NULL;
+    }
+    mov->reorder_count = 0;
+}
+
+static int mov_reorder_push(AVFormatContext *s, AVPacket *pkt)
+{
+    MOVContext *mov = s->priv_data;
+    MOVStreamContext *sc = s->streams[pkt->stream_index]->priv_data;
+    MOVPacketNode *node = av_malloc(sizeof(*node));
+    if (!node)
+        return AVERROR(ENOMEM);
+    av_packet_move_ref(&node->pkt, pkt);
+    node->next = NULL;
+    if (sc->reorder_tail)
+        sc->reorder_tail->next = node;
+    else
+        sc->reorder_head = node;
+    sc->reorder_tail = node;
+    mov->reorder_count++;
+    return 0;
+}
+
+static void mov_reorder_pop(AVFormatContext *s, MOVStreamContext *sc, AVPacket *pkt)
+{
+    MOVContext *mov = s->priv_data;
+    MOVPacketNode *node = sc->reorder_head;
+    sc->reorder_head = node->next;
+    if (!sc->reorder_head)
+        sc->reorder_tail = NULL;
+    av_packet_move_ref(pkt, &node->pkt);
+    av_free(node);
+    mov->reorder_count--;
+}
+
 static AVIndexEntry *mov_find_next_sample(AVFormatContext *s, AVStream **st)
 {
+    MOVContext *mov = s->priv_data;
     AVIndexEntry *sample = NULL;
     AVIndexEntry *best_dts_sample = NULL;
     AVIndexEntry *best_pos_sample = NULL;
@@ -7018,7 +7105,16 @@ static AVIndexEntry *mov_find_next_sample(AVFormatContext *s, AVStream **st)
         MOVStreamContext *msc = avst->priv_data;
         if (msc->pb && msc->current_sample < avst->nb_index_entries) {
             AVIndexEntry *current_sample = &avst->index_entries[msc->current_sample];
-            int64_t dts = av_rescale(current_sample->timestamp, AV_TIME_BASE, msc->time_scale);
+            int64_t dts;
+            uint64_t dtsdiff;
+            if (mov->reorder_enabled) {
+                if (!sample || current_sample->pos < sample->pos) {
+                    sample = current_sample;
+                    *st = avst;
+                }
+                continue;
+            }
+            dts = av_rescale(current_sample->timestamp, AV_TIME_BASE, msc->time_scale);
             av_log(s, AV_LOG_TRACE, "stream %d, sample %d, dts %"PRId64"\n", i, msc->current_sample, dts);
             if (!best_dts_sample || (!(s->pb->seekable & AVIO_SEEKABLE_NORMAL) && current_sample->pos < best_dts_sample->pos) ||
                 ((s->pb->seekable & AVIO_SEEKABLE_NORMAL) &&
@@ -7118,7 +7214,7 @@ static int mov_change_extradata(MOVStreamContext *sc, AVPacket *pkt)
     return 0;
 }
 
-static int mov_read_packet(AVFormatContext *s, AVPacket *pkt)
+static int mov_read_packet_single(AVFormatContext *s, AVPacket *pkt)
 {
     MOVContext *mov = s->priv_data;
     MOVStreamContext *sc;
@@ -7292,6 +7388,59 @@ static int mov_read_packet(AVFormatContext *s, AVPacket *pkt)
     return 0;
 }
 
+static int mov_read_packet(AVFormatContext *s, AVPacket *pkt)
+{
+    MOVContext *mov = s->priv_data;
+    int ret;
+
+    if (!mov->reorder_enabled)
+        return mov_read_packet_single(s, pkt);
+
+    for (;;) {
+        if (mov->reorder_count > 0) {
+            MOVStreamContext *best_sc = NULL;
+            int64_t min_head_dts = INT64_MAX;
+            int64_t min_next_dts = INT64_MAX;
+            int i;
+            for (i = 0; i < s->nb_streams; i++) {
+                MOVStreamContext *sc = s->streams[i]->priv_data;
+                if (sc->reorder_head) {
+                    int64_t dts = mov_reorder_pkt_dts(s, &sc->reorder_head->pkt);
+                    if (dts < min_head_dts) {
+                        min_head_dts = dts;
+                        best_sc = sc;
+                    }
+                }
+                if (sc->current_sample < s->streams[i]->nb_index_entries) {
+                    int64_t ts = s->streams[i]->index_entries[sc->current_sample].timestamp;
+                    if (ts != AV_NOPTS_VALUE)
+                        min_next_dts = FFMIN(min_next_dts,
+                            av_rescale_q(ts, s->streams[i]->time_base, AV_TIME_BASE_Q));
+                }
+            }
+            if (mov->reorder_eof || min_head_dts <= min_next_dts) {
+                mov_reorder_pop(s, best_sc, pkt);
+                return 0;
+            }
+        }
+        if (mov->reorder_eof)
+            return AVERROR_EOF;
+
+        ret = mov_read_packet_single(s, pkt);
+        if (ret < 0) {
+            if (ret == AVERROR_EOF) {
+                mov->reorder_eof = 1;
+                continue;
+            }
+            return ret;
+        }
+        ret = mov_reorder_push(s, pkt);
+        av_packet_unref(pkt);
+        if (ret < 0)
+            return ret;
+    }
+}
+
 static int mov_seek_fragment(AVFormatContext *s, AVStream *st, int64_t timestamp)
 {
     MOVContext *mov = s->priv_data;
@@ -7378,6 +7527,9 @@ static int mov_read_seek(AVFormatContext *s, int stream_index, int64_t sample_ti
     if (sample < 0)
         return sample;
 
+    mov_reorder_clear(mc);
+    mc->reorder_eof = 0;
+
     if (mc->seek_individually) {
         /* adjust seek timestamp to found sample timestamp */
         int64_t seek_timestamp = st->index_entries[sample].timestamp;
@@ -7463,6 +7615,8 @@ static const AVOption mov_options[] = {
 
     {"allow_multi_extradata", "", OFFSET(allow_multi_extradata), AV_OPT_TYPE_BOOL, {.i64 = 0},
         0, 1, FLAGS},
+    { "reorder_packets", "Demux fragments in file-offset order and reorder packets by DTS",
+        OFFSET(reorder_packets), AV_OPT_TYPE_BOOL, {.i64 = 1}, 0, 1, FLAGS },
     { NULL },
 };
 
